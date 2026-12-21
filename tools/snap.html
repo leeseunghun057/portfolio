@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="ko">
+<head><meta charset="utf-8"><title>선화 그림 찍기</title>
+<style>body{font:13px/1.6 ui-monospace,monospace;margin:24px;background:#F7F7F5;color:#141414}canvas{border:1px solid #ccc;max-width:100%}</style>
+</head>
+<body>
+<h1>선화 그림 찍기 (WORKS 목록·상세 머리 그림)</h1>
+<p>사용: <code>node tools/serve.js</code> 뒤 <code>/tools/snap.html?model=h22&amp;out=H22&amp;skip=PCB|Bumpon</code>.
+첫 화면 H70과 같은 방식(종이색 면 + 평면 명암 + 먹선)으로 같은 방향에서 찍어 <code>assets/line/&lt;out&gt;.png</code>로 저장한다(바탕 투명). 저장 뒤 여백은 python으로 잘라 낸다.
+선택: <code>dir=x,y,z</code> 보는 방향(기본 H70 카메라 방향), <code>up=z|y</code>, <code>w</code>·<code>h</code> 픽셀,
+<code>ortho=1</code> 평행 투상(입면·단면 스케치용), <code>ex=Top:0,0,5.9;Plate:0,0,4.45</code> 분해(부품 이름 끝부분:x,y,z, <code>unit</code> 기본 22 mm 단위),
+<code>tags=Top,Plate,…</code> 부품마다 지시선을 걸 점(그림 픽셀)을 <code>window.TAGS</code>와 아래 기록에 남긴다.</p>
+<pre id="log">준비 중…</pre>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js"}}</script>
+<script type="module">
+import * as THREE from 'three';
+const log = (m) => { document.getElementById('log').textContent += '\n' + m; };
+const q = new URLSearchParams(location.search);
+const model = (q.get('model') || 'h70').replace(/[^\w-]/g, '');
+const out = (q.get('out') || model).replace(/[^\w-]/g, '');
+const skip = q.get('skip') ? new RegExp(q.get('skip'), 'i') : null;
+const W = Number(q.get('w') || 1600), H = Number(q.get('h') || 1200);
+const up = q.get('up') === 'y' ? new THREE.Vector3(0, 1, 0) : new THREE.Vector3(0, 0, 1);
+// 기본 방향: 첫 화면 H70 카메라(눈 − 목표)와 같은 방향
+const dir = new THREE.Vector3(...(q.get('dir') || '614.6,-664.9,223.9').split(',').map(Number)).normalize();
+const unit = Number(q.get('unit') || 22);
+const ex = Object.fromEntries((q.get('ex') || '').split(';').filter(Boolean).map((t) => { const [k, v] = t.split(':'); return [k, new THREE.Vector3(...v.split(',').map(Number)).multiplyScalar(unit)]; }));
+const nameIs = (name, e) => name === e || name.endsWith('_' + e) || name.endsWith('-' + e);
+const offOf = (name) => { const k = Object.keys(ex).find((e) => nameIs(name, e)); return k ? ex[k] : new THREE.Vector3(); };
+const tagNames = (q.get('tags') || '').split(',').filter(Boolean);
+// mir=부품:cx,cy,s — 한 개만 든 부품을 네(또는 두) 개로 (render.html과 같은 규칙), tf=부품:dx,dy,dz,sx,sy,sz 자리 고침
+const mir = Object.fromEntries((q.get('mir') || '').split(';').filter(Boolean).map((t) => { const [k, v] = t.split(':'); return [k, v.split(',').map(Number)]; }));
+const tf = Object.fromEntries((q.get('tf') || '').split(';').filter(Boolean).map((t) => { const [k, v] = t.split(':'); return [k, v.split(',').map(Number)]; }));
+const mirMats = ([cx, cy, s = 0]) => {
+  const fx = new THREE.Matrix4().set(-1, 0, 0, 2 * cx, 0, 1, 0, 0, -2 * s, 0, 1, 2 * s * cx, 0, 0, 0, 1);
+  const fy = new THREE.Matrix4().set(1, 0, 0, 0, 0, -1, 0, 2 * cy, 0, 0, 1, 0, 0, 0, 0, 1);
+  const I = new THREE.Matrix4();
+  return Number.isNaN(cx) ? [I, fy] : [I, fx, fy, fy.clone().multiply(fx)];
+};
+// hi=부품,…: 그 부품만 강조색 면으로 (구조 메모 그림). pts=x,y,z;…: 모델 좌표 점의 그림 픽셀을 window.PTS로
+const hiNames = (q.get('hi') || '').split(',').filter(Boolean);
+const hiFill = new THREE.MeshLambertMaterial({ color: Number('0x' + (q.get('hic') || 'd9381e')), flatShading: true, polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1, side: THREE.DoubleSide });
+if (q.get('xray') === '1') { hiFill.depthTest = false; hiFill.transparent = true; hiFill.opacity = 0.85; } // 가려진 강조 부품도 보이게
+const ptsIn = (q.get('pts') || '').split(';').filter(Boolean).map((t) => new THREE.Vector3(...t.split(',').map(Number)));
+const tagPts = [];
+
+const [head, bin] = await Promise.all([fetch(`/assets/model/${model}.json`).then((r) => r.json()), fetch(`/assets/model/${model}.bin`).then((r) => r.arrayBuffer())]);
+const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, preserveDrawingBuffer: true });
+renderer.setPixelRatio(1);
+renderer.setSize(W, H);
+renderer.setClearColor(0x000000, 0); // 바탕은 투명: 페이지의 종이·격자 위에 그대로 얹힌다
+document.body.appendChild(renderer.domElement);
+const scene = new THREE.Scene();
+const fill = new THREE.MeshLambertMaterial({ color: 0xf7f7f5, flatShading: true, polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1, side: THREE.DoubleSide });
+scene.add(new THREE.AmbientLight(0xffffff, Math.PI * 0.7));
+const sun = new THREE.DirectionalLight(0xffffff, Math.PI * 0.42);
+sun.position.copy(up.z ? new THREE.Vector3(-0.35, -0.55, 1) : new THREE.Vector3(-0.35, 1, 0.55));
+scene.add(sun);
+const ink = new THREE.LineBasicMaterial({ color: 0x141414 });
+const box = new THREE.Box3();
+let n = 0;
+for (const p of head.parts) {
+  if (skip && skip.test(p.name)) { log('뺌: ' + p.name); continue; }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(bin, p.pos[0], p.pos[1]), 3));
+  g.setIndex(new THREE.BufferAttribute(new Uint32Array(bin, p.idx[0], p.idx[1]), 1));
+  const eg = new THREE.BufferGeometry();
+  eg.setAttribute('position', new THREE.BufferAttribute(new Float32Array(bin, p.edges[0], p.edges[1]), 3));
+  const off = offOf(p.name);
+  const mirKey = Object.keys(mir).find((e) => nameIs(p.name, e)), tfKey = Object.keys(tf).find((e) => nameIs(p.name, e));
+  const isHi = hiNames.some((h) => nameIs(p.name, h));
+  let firstMat = null;
+  for (const mm4 of mirKey ? mirMats(mir[mirKey]) : [new THREE.Matrix4()]) {
+    const m = new THREE.Mesh(g, isHi ? hiFill : fill), l = new THREE.LineSegments(eg, ink);
+    for (const o of [m, l]) {
+      o.position.copy(off);
+      if (tfKey) { const [dx, dy, dz, sx = 1, sy = 1, sz = 1] = tf[tfKey]; o.position.add(new THREE.Vector3(dx, dy, dz)); o.scale.set(sx, sy, sz); }
+      o.updateMatrix(); o.matrix.multiply(mm4); o.matrixAutoUpdate = false; o.updateMatrixWorld();
+    }
+    if (isHi) m.renderOrder = 10;
+    scene.add(m, l);
+    box.expandByObject(m);
+    firstMat ??= m.matrix.clone();
+  }
+  const tn = tagNames.find((t) => nameIs(p.name, t));
+  if (tn) { // 부품 상자 가운데에 가장 가까운 정점(부품 표면 위의 점)
+    const arr = g.attributes.position.array, mid = new THREE.Vector3(...p.min).add(new THREE.Vector3(...p.max)).multiplyScalar(0.5);
+    const cands = [];
+    for (let i = 0; i < arr.length; i += 3 * Math.max(1, Math.floor(arr.length / 3 / 4000))) cands.push(new THREE.Vector3(arr[i], arr[i + 1], arr[i + 2]).applyMatrix4(firstMat));
+    tagPts.push({ name: tn, mid: mid.applyMatrix4(firstMat), cands });
+  }
+  n++;
+}
+log(`부품 ${n}개, 상자 ${box.min.toArray().map((v) => v.toFixed(1))} ~ ${box.max.toArray().map((v) => v.toFixed(1))}`);
+const ortho = q.get('ortho') === '1';
+const camera = ortho ? new THREE.OrthographicCamera(-1, 1, 1, -1, 1, 100000) : new THREE.PerspectiveCamera(22.6, W / H, 1, 100000);
+camera.up.copy(up);
+const c = box.getCenter(new THREE.Vector3()), size = box.getSize(new THREE.Vector3()).length();
+// 거리 맞추기: 상자 8점이 그림의 가로·세로 86% 안에 들도록 (이분 탐색)
+const corners = [];
+for (const x of [box.min.x, box.max.x]) for (const y of [box.min.y, box.max.y]) for (const z of [box.min.z, box.max.z]) corners.push(new THREE.Vector3(x, y, z));
+let extent;
+if (ortho) { // 평행 투상: 거리 대신 화면 반폭을 맞춘다
+  extent = (hw) => { camera.left = -hw; camera.right = hw; camera.top = hw * H / W; camera.bottom = -hw * H / W; camera.position.copy(c).addScaledVector(dir, size * 3); camera.lookAt(c); camera.updateMatrixWorld(); camera.updateProjectionMatrix(); let e = 0; for (const k of corners) { const v = k.clone().project(camera); e = Math.max(e, Math.abs(v.x), Math.abs(v.y)); } return e; };
+} else {
+  extent = (d) => { camera.position.copy(c).addScaledVector(dir, d); camera.lookAt(c); camera.updateMatrixWorld(); camera.updateProjectionMatrix(); let e = 0; for (const k of corners) { const v = k.clone().project(camera); e = Math.max(e, Math.abs(v.x), Math.abs(v.y)); } return e; };
+}
+let lo = size * (ortho ? 0.01 : 0.3), hi = size * 20;
+for (let i = 0; i < 40; i++) { const mid = (lo + hi) / 2; if (extent(mid) > 0.86) lo = mid; else hi = mid; }
+extent(hi);
+// 지시선 점: 부품 상자 가운데의 화면 위치에 가장 가까운, 카메라 쪽 정점
+const toPx = (v) => { const s = v.clone().project(camera); return [(s.x + 1) / 2 * W, (1 - s.y) / 2 * H, s.z]; };
+window.TAGS = tagPts.map(({ name, mid, cands }) => {
+  const m = toPx(mid); let best = null;
+  for (const v of cands) { const s = toPx(v); const d = Math.hypot(s[0] - m[0], s[1] - m[1]) + s[2] * 40; if (!best || d < best.d) best = { d, s }; }
+  return { name, x: Math.round(best.s[0]), y: Math.round(best.s[1]) };
+});
+if (window.TAGS.length) log('TAGS ' + JSON.stringify(window.TAGS));
+window.PTS = ptsIn.map((v) => { const s = toPx(v); return [Math.round(s[0]), Math.round(s[1])]; });
+if (window.PTS.length) log('PTS ' + JSON.stringify(window.PTS));
+renderer.render(scene, camera);
+const blob = await new Promise((r) => renderer.domElement.toBlob(r, 'image/png'));
+await fetch(`/save?name=${out}.png`, { method: 'POST', body: blob });
+log(`저장: assets/line/${out}.png (${(blob.size / 1024).toFixed(0)} KB)`);
+document.title = 'DONE';
+</script>
+</body>
+</html>

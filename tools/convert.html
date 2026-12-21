@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="ko">
+<head><meta charset="utf-8"><title>STEP → 선화 모델 변환</title>
+<style>body{font:13px/1.6 ui-monospace,monospace;margin:24px;background:#F7F7F5;color:#141414}pre{white-space:pre-wrap}</style>
+</head>
+<body>
+<h1>STEP → 선화 모델 변환</h1>
+<p>사용: <code>node tools/serve.js</code> 실행 뒤 <code>/tools/convert.html?out=h70&amp;files=C:\...\A.step|C:\...\B.step</code>.
+파일 하나에 부품이 여러 개면 STEP 안의 이름을, 파일이 부품마다 나뉘어 있으면 파일 이름을 부품 이름으로 쓴다.
+결과: <code>assets/model/&lt;out&gt;.json</code>(부품 목록·위치) + <code>&lt;out&gt;.bin</code>(Float32 면·선, Uint32 색인, Float32 STEP 면 경계선 fedges).</p>
+<pre id="log">준비 중…</pre>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js"}}</script>
+<script type="module">
+import * as THREE from 'three';
+const OCCT = 'https://cdn.jsdelivr.net/npm/occt-import-js@0.0.23/dist/';
+const log = (m) => { document.getElementById('log').textContent += '\n' + m; };
+const q = new URLSearchParams(location.search);
+const out = (q.get('out') || 'model').replace(/[^\w-]/g, '');
+const files = (q.get('files') || '').split('|').filter(Boolean);
+const EDGE_ANGLE = Number(q.get('angle') || 20); // 이 각도보다 꺾인 모서리만 선으로 (곡면의 잔선은 뺀다)
+
+await new Promise((res, rej) => { const s = document.createElement('script'); s.src = OCCT + 'occt-import-js.js'; s.onload = res; s.onerror = rej; document.head.appendChild(s); });
+const occt = await window.occtimportjs({ locateFile: (n) => OCCT + n });
+log(`occt 준비, 파일 ${files.length}개, 모서리 기준 ${EDGE_ANGLE}°`);
+
+const parts = [];
+// STEP 면 경계: 삼각형마다 어느 STEP 면(brep_faces)에서 왔는지 보고, 서로 다른 면의 삼각형이 맞닿은 변(또는 한쪽만 있는 변)을 모은다.
+// 정점은 면마다 따로 있을 수 있어 좌표(0.001 mm 반올림)로 같은 변을 찾는다. 꺾임이 얕아 EdgesGeometry가 놓치는 면 테두리까지 나온다
+function faceEdges(pos, idx, faces) {
+  if (!faces?.length) return new Float32Array(0);
+  const faceOf = new Int32Array(idx.length / 3).fill(-1);
+  faces.forEach((f, k) => { for (let t = f.first; t <= f.last; t++) faceOf[t] = k; });
+  const key = (i) => `${Math.round(pos[i * 3] * 1000)},${Math.round(pos[i * 3 + 1] * 1000)},${Math.round(pos[i * 3 + 2] * 1000)}`;
+  const seen = new Map();
+  for (let t = 0; t < idx.length / 3; t++) {
+    for (let e = 0; e < 3; e++) {
+      const a = idx[t * 3 + e], b = idx[t * 3 + (e + 1) % 3];
+      const ka = key(a), kb = key(b), k = ka < kb ? ka + '|' + kb : kb + '|' + ka;
+      const s = seen.get(k);
+      if (!s) seen.set(k, { a, b, f: new Set([faceOf[t]]), n: 1 }); else { s.f.add(faceOf[t]); s.n++; }
+    }
+  }
+  const out = [];
+  for (const s of seen.values()) if (s.f.size > 1 || s.n === 1) out.push(pos[s.a * 3], pos[s.a * 3 + 1], pos[s.a * 3 + 2], pos[s.b * 3], pos[s.b * 3 + 1], pos[s.b * 3 + 2]);
+  return new Float32Array(out);
+}
+for (const f of files) {
+  const buf = new Uint8Array(await (await fetch('/step?f=' + encodeURIComponent(f))).arrayBuffer());
+  const r = occt.ReadStepFile(buf, { linearUnit: 'millimeter', linearDeflectionType: 'bounding_box_ratio', linearDeflection: 0.0008, angularDeflection: 0.35 });
+  if (!r.success) { log('실패: ' + f); continue; }
+  const base = f.split(/[\\/]/).pop().replace(/\.(stp|step)$/i, '');
+  r.meshes.forEach((m, i) => {
+    const name = r.meshes.length > 1 ? (m.name || `${base}_${i + 1}`) : base;
+    const pos = new Float32Array(m.attributes.position.array);
+    const idx = new Uint32Array(m.index.array);
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    g.setIndex(new THREE.BufferAttribute(idx, 1));
+    const edges = new THREE.EdgesGeometry(g, EDGE_ANGLE).attributes.position.array;
+    const fedges = faceEdges(pos, idx, m.brep_faces);
+    g.computeBoundingBox();
+    const bb = g.boundingBox;
+    parts.push({ name, pos, idx, edges: new Float32Array(edges), fedges, min: bb.min.toArray(), max: bb.max.toArray(), color: m.color || null });
+    log(`${name}: 면 ${idx.length / 3}, 선 ${edges.length / 6}, STEP 면 ${m.brep_faces?.length ?? 0} · 면 경계 ${fedges.length / 6}`);
+  });
+}
+
+// 이진 파일: 부품마다 [위치 Float32][색인 Uint32][선 Float32] 차례로. 머리(JSON)에 자리와 개수.
+let off = 0;
+const head = { unit: 'mm', edgeAngle: EDGE_ANGLE, source: files.map((f) => f.split(/[\\/]/).pop()), parts: [] };
+for (const p of parts) {
+  const e = { name: p.name, min: p.min, max: p.max, color: p.color, pos: [off, p.pos.length] }; off += p.pos.byteLength;
+  e.idx = [off, p.idx.length]; off += p.idx.byteLength;
+  e.edges = [off, p.edges.length]; off += p.edges.byteLength;
+  e.fedges = [off, p.fedges.length]; off += p.fedges.byteLength;
+  head.parts.push(e);
+}
+const bin = new Uint8Array(off);
+for (const p of parts) {
+  const e = head.parts.find((x) => x.name === p.name);
+  bin.set(new Uint8Array(p.pos.buffer), e.pos[0]);
+  bin.set(new Uint8Array(p.idx.buffer), e.idx[0]);
+  bin.set(new Uint8Array(p.edges.buffer), e.edges[0]);
+  bin.set(new Uint8Array(p.fedges.buffer), e.fedges[0]);
+}
+await fetch(`/save?name=${out}.bin`, { method: 'POST', body: bin });
+await fetch(`/save?name=${out}.json`, { method: 'POST', body: JSON.stringify(head) });
+log(`저장: assets/model/${out}.json, ${out}.bin (${(off / 1048576).toFixed(2)} MB)`);
+document.title = 'DONE';
+</script>
+</body>
+</html>

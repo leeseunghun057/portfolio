@@ -1,0 +1,197 @@
+<!doctype html>
+<html lang="ko">
+<head><meta charset="utf-8"><title>렌더 찍기</title>
+<style>body{font:13px/1.6 ui-monospace,monospace;margin:24px;background:#F5F4F0;color:#141414}canvas{border:1px solid #ccc;max-width:100%}</style>
+</head>
+<body>
+<h1>렌더 찍기 (원근 · 조명 · 바닥 그림자, 바탕 투명)</h1>
+<p>사용: <code>node tools/serve.js</code> 뒤 <code>/tools/render.html?model=h70&amp;out=R-H70-hero</code>.
+STEP에서 바꾼 <code>assets/model/&lt;model&gt;</code>을 부품 이름별 재질(검은 아노다이징 상판, 흰 하판, 스테인리스 무게추, 황동 코어)로 그려
+<code>assets/line/&lt;out&gt;.png</code>로 저장한다. 그림자는 바닥에만 떨어지고 나머지는 투명. 여백은 python으로 잘라 낸다.
+선택: <code>dir=x,y,z</code> 보는 방향, <code>up=z|y</code>, <code>fov</code> 화각(기본 28), <code>w</code>·<code>h</code>, <code>skip=정규식</code>,
+<code>hi=부품,…</code> 그 부품만 붉게, <code>ghost=1</code> 나머지 부품을 반투명하게, <code>ex=부품:x,y,z;…</code> 분해, <code>upv=x,y,z</code> 그림 위쪽 방향(아래에서 볼 때), <code>floor=0</code> 그림자 끄기, <code>ink=부품:z1,z2</code> 로고 인필(검정), <code>mir=부품:cx,cy</code> 네 방향 복제, <code>sun=x,y,z</code> 빛 방향.</p>
+<pre id="log">준비 중…</pre>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"}}</script>
+<script type="module">
+import * as THREE from 'three';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { toCreasedNormals } from 'three/addons/utils/BufferGeometryUtils.js';
+const log = (m) => { document.getElementById('log').textContent += '\n' + m; };
+const q = new URLSearchParams(location.search);
+const model = (q.get('model') || 'h70').replace(/[^\w,-]/g, '');
+const out = (q.get('out') || 'R-' + model.replace(/,/g, '-')).replace(/[^\w-]/g, '');
+const skip = q.get('skip') ? new RegExp(q.get('skip'), 'i') : null;
+const W = Number(q.get('w') || 2400), H = Number(q.get('h') || 1500);
+const upY = q.get('up') === 'y';
+const up = q.get('upv') ? new THREE.Vector3(...q.get('upv').split(',').map(Number)) : upY ? new THREE.Vector3(0, 1, 0) : new THREE.Vector3(0, 0, 1);
+const dir = new THREE.Vector3(...(q.get('dir') || '614.6,-664.9,223.9').split(',').map(Number)).normalize();
+const unit = Number(q.get('unit') || 22);
+const ex = Object.fromEntries((q.get('ex') || '').split(';').filter(Boolean).map((t) => { const [k, v] = t.split(':'); return [k, new THREE.Vector3(...v.split(',').map(Number)).multiplyScalar(unit)]; }));
+const nameIs = (name, e) => name === e || name.endsWith('_' + e) || name.endsWith('-' + e);
+const offOf = (name) => { const k = Object.keys(ex).find((e) => nameIs(name, e)); return k ? ex[k] : new THREE.Vector3(); };
+const hiNames = (q.get('hi') || '').split(',').filter(Boolean);
+const ghost = q.get('ghost') === '1';
+// ink=부품:z1,z2 — 그 부품에서 높이 z1~z2 안에 든 면(파인 로고의 바닥·벽)을 검정으로 메운다(인필)
+const ink = Object.fromEntries((q.get('ink') || '').split(';').filter(Boolean).map((t) => { const [k, v] = t.split(':'); return [k, v.split(',').map(Number)]; }));
+// mir=부품:cx,cy — 한 개만 든 부품을 (cx, cy) 기준 x · y · xy로 뒤집어 네 개로 (Fixerx4)
+// mir=부품:cx,cy,s — s는 x로 뒤집은 복제를 z로 기울이는 기울기(쐐기 케이스의 뒤쪽 모서리)
+const mirMats = ([cx, cy, s = 0]) => {
+  const fx = new THREE.Matrix4().set(-1, 0, 0, 2 * cx, 0, 1, 0, 0, -2 * s, 0, 1, 2 * s * cx, 0, 0, 0, 1);
+  const fy = new THREE.Matrix4().set(1, 0, 0, 0, 0, -1, 0, 2 * cy, 0, 0, 1, 0, 0, 0, 0, 1);
+  const I = new THREE.Matrix4();
+  return Number.isNaN(cx) ? [I, fy] : [I, fx, fy, fy.clone().multiply(fx)]; // cx가 x면 좌우(y)만
+};
+window.mirMats = mirMats;
+const mir = Object.fromEntries((q.get('mir') || '').split(';').filter(Boolean).map((t) => { const [k, v] = t.split(':'); return [k, v.split(',').map(Number)]; }));
+
+// 재질: 부품 이름(Fusion 컴포넌트 이름)으로 고른다
+const M = {
+  alu: new THREE.MeshPhysicalMaterial({ color: 0xbcc0c4, metalness: 1, roughness: 0.3 }),
+  rubber: new THREE.MeshPhysicalMaterial({ color: 0x1b1b1b, metalness: 0, roughness: 0.9 }),
+  ink: new THREE.MeshPhysicalMaterial({ color: 0x0c0c0d, metalness: 0.2, roughness: 0.6 }),
+  black: new THREE.MeshPhysicalMaterial({ color: 0x18191b, metalness: 0.55, roughness: 0.42, clearcoat: 0.3, clearcoatRoughness: 0.5 }),
+  white: new THREE.MeshPhysicalMaterial({ color: 0xe8e8e4, metalness: 0.15, roughness: 0.5 }),
+  steel: new THREE.MeshPhysicalMaterial({ color: 0xaeb2b7, metalness: 1, roughness: 0.34 }),
+  brass: new THREE.MeshPhysicalMaterial({ color: 0xc9a457, metalness: 1, roughness: 0.32 }),
+  plate: new THREE.MeshPhysicalMaterial({ color: 0x2b2c2f, metalness: 0.7, roughness: 0.45 }),
+  badge: new THREE.MeshPhysicalMaterial({ color: 0xa9adb2, metalness: 1, roughness: 0.48 }), // BJ SUS316L (소결 무광)
+  diff: new THREE.MeshPhysicalMaterial({ color: 0xffffff, metalness: 0, roughness: 0.3, emissive: 0xffffff, emissiveIntensity: 0.35 }),
+  hi: new THREE.MeshPhysicalMaterial({ color: 0xd9381e, metalness: 0.1, roughness: 0.45 }),
+  abs: new THREE.MeshPhysicalMaterial({ color: 0x151516, metalness: 0, roughness: 0.55 }), // 검정 ABS (무광 플라스틱)
+};
+// 색 구성: scheme=silver(HesperusFRL), 모델 이름이 hassium · palm이면 그 모델 구성, 나머지는 MasterPiece(검은 상판 · 흰 하판)
+const scheme = q.get('scheme') || '';
+const pickFor = (model, n) => {
+  if (/Bumpon|Feet/i.test(n)) return M.rubber;
+  if (scheme === 'silver') { if (/Internal/i.test(n)) return M.brass; if (/Weight|BackPlate/i.test(n)) return M.steel; if (/Plate/i.test(n)) return M.plate; if (/Badge/i.test(n)) return M.black; return M.alu; }
+  if (model === 'hassium') { if (/Badge1/i.test(n)) return M.alu; if (/Weight/i.test(n)) return M.steel; if (/Plate/i.test(n)) return M.plate; return M.black; } // 배지 은색, 배지 밑 판 · 상하판 검정, 무게추 안팎 SUS
+  if (model === 'palm') { if (/Logo/i.test(n)) return M.abs; if (/ExternalWeight1/i.test(n)) return M.black; if (/Top|Weight/i.test(n)) return M.steel; return M.black; } // SUS 상판 · 무게추, 외부 무게추1(H70 Weight1에서 가져온 판)은 검정 아노다이징 알루미늄, 레진 하판과 옆판은 검정, 가운데 로고는 검정 ABS
+  if (model === 'herald') { if (/Logo|Inlay|TopArrow/i.test(n)) return M.steel; if (/Diff/i.test(n)) return M.diff; if (/Internal/i.test(n)) return M.steel; if (/Top/i.test(n)) return M.black; if (/Bottom/i.test(n)) return M.white; if (/Plate/i.test(n)) return M.plate; return M.black; }
+  if (model === 'h22' && /Plate$/i.test(n) && !/BackPlate/i.test(n)) return M.steel; // H22 보강판은 SUS
+  if (/Badge/i.test(n)) return M.badge;
+  if (/Diff/i.test(n)) return M.diff;
+  if (/ExternalWeight1/i.test(n)) return M.black; // 맨 뒤 판(폭 50)은 검정
+  if (/ExternalWeight/i.test(n)) return M.steel;
+  if (/InternalWeight/i.test(n)) return model === 'h22' ? M.steel : M.brass;
+  if (/Core/i.test(n)) return M.brass;
+  if (/BackPlate|Top/i.test(n)) return M.black;
+  if (/Bottom/i.test(n)) return M.white;
+  if (/Plate/i.test(n)) return M.plate;
+  return M.badge;
+};
+for (const k in M) M[k].side = THREE.DoubleSide;
+
+// model=h70,palm 여러 모델을 한 장면에. at=palm:dx,dy,dz,회전°(z축) 모델 자리. tf=부품:dx,dy,dz,sx,sy,sz 부품 자리 고침(위치가 틀린 STEP)
+const models = model.split(',').filter(Boolean);
+const at = Object.fromEntries((q.get('at') || '').split(';').filter(Boolean).map((t) => { const [k, v] = t.split(':'); return [k, v.split(',').map(Number)]; }));
+const tf = Object.fromEntries((q.get('tf') || '').split(';').filter(Boolean).map((t) => { const [k, v] = t.split(':'); return [k, v.split(',').map(Number)]; }));
+const loaded = await Promise.all(models.map((m) => Promise.all([fetch(`/assets/model/${m}.json`).then((r) => r.json()), fetch(`/assets/model/${m}.bin`).then((r) => r.arrayBuffer())])));
+const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, preserveDrawingBuffer: true });
+renderer.setPixelRatio(1);
+renderer.setSize(W, H);
+renderer.setClearColor(0x000000, 0);
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.05;
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.VSMShadowMap;
+document.body.appendChild(renderer.domElement);
+const scene = new THREE.Scene();
+const pmrem = new THREE.PMREMGenerator(renderer);
+scene.environment = pmrem.fromScene(new RoomEnvironment(renderer), 0.04).texture;
+scene.add(new THREE.HemisphereLight(0xffffff, 0x8a8478, 0.6));
+
+const box = new THREE.Box3(), fitBox = new THREE.Box3();
+const fitNames = (q.get('fit') || '').split(',').filter(Boolean); // fit=부품,… 그 부품에 카메라를 맞춘다(근접)
+let n = 0;
+for (const [mi, [head, bin]] of loaded.entries()) {
+const mname = models[mi];
+const grp = new THREE.Group();
+if (at[mname]) { const [dx, dy, dz, rz = 0] = at[mname]; grp.position.set(dx, dy, dz); grp.rotation.z = rz * Math.PI / 180; }
+scene.add(grp); grp.updateMatrixWorld();
+for (const p of head.parts) {
+  if (skip && skip.test(p.name)) { log('뺌: ' + p.name); continue; }
+  const pos = new Float32Array(bin, p.pos[0], p.pos[1]), idx = new Uint32Array(bin, p.idx[0], p.idx[1]);
+  const isHi = hiNames.some((h) => nameIs(p.name, h));
+  let mat = isHi ? M.hi : pickFor(mname, p.name);
+  if (ghost && !isHi) { mat = mat.clone(); mat.transparent = true; mat.opacity = 0.22; mat.depthWrite = false; }
+  // 면을 나눈다: 인필 높이에 든 삼각형은 검정
+  const inkKey = Object.keys(ink).find((e) => nameIs(p.name, e));
+  const sets = [[[], mat]];
+  if (inkKey && !isHi) {
+    const [z1, z2] = ink[inkKey]; const a = [], b = [];
+    for (let t = 0; t < idx.length; t += 3) {
+      const z = [0, 1, 2].map((k) => pos[idx[t + k] * 3 + 2]);
+      (Math.max(...z) <= z2 + 1e-3 && Math.max(...z) >= z1 - 1e-3 ? b : a).push(idx[t], idx[t + 1], idx[t + 2]);
+    }
+    sets[0][0] = a; sets.push([b, M.ink]); log(`인필 ${p.name}: 면 ${b.length / 3}`);
+  } else sets[0][0] = null;
+  const mirKey = Object.keys(mir).find((e) => nameIs(p.name, e));
+  const flips = mirKey ? mirMats(mir[mirKey]) : [null];
+  for (const [list, mm] of sets) {
+    let g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    g.setIndex(list ? list : new THREE.BufferAttribute(idx, 1));
+    g = toCreasedNormals(g, Math.PI / 6); // 둥근 면은 매끈하게, 모서리는 날카롭게
+    for (const mm4 of flips) {
+      const m = new THREE.Mesh(g, mm);
+      m.position.copy(offOf(p.name));
+      const tfKey = Object.keys(tf).find((e) => nameIs(p.name, e));
+      if (tfKey) { const [dx, dy, dz, sx = 1, sy = 1, sz = 1] = tf[tfKey]; m.position.x += dx; m.position.y += dy; m.position.z += dz; m.scale.set(sx, sy, sz); }
+      if (mm4) { m.updateMatrix(); m.matrix.multiply(mm4); m.matrixAutoUpdate = false; }
+      m.castShadow = !(ghost && !isHi);
+      m.receiveShadow = true;
+      if (isHi) m.renderOrder = 10;
+      grp.add(m);
+      m.updateMatrixWorld(); box.expandByObject(m);
+      if (fitNames.some((f) => nameIs(p.name, f))) fitBox.expandByObject(m);
+    }
+  }
+  n++;
+}
+}
+log(`부품 ${n}개`);
+const c = box.getCenter(new THREE.Vector3()), size = box.getSize(new THREE.Vector3()).length();
+
+// 바닥: 그림자만 받는 투명 면 (모델 바닥 높이)
+if (q.get('floor') !== '0') {
+  const ground = new THREE.Mesh(new THREE.PlaneGeometry(size * 8, size * 8), new THREE.ShadowMaterial({ opacity: 0.32 }));
+  if (upY) { ground.rotation.x = -Math.PI / 2; ground.position.set(c.x, box.min.y - 0.05, c.z); } else { ground.position.set(c.x, c.y, box.min.z - 0.05); }
+  ground.receiveShadow = true;
+  scene.add(ground);
+}
+// 주광: 위 왼쪽 뒤에서. 그림자가 오른쪽 앞으로 부드럽게 떨어진다
+const sunDir = new THREE.Vector3(...(q.get('sun') || (upY ? '-0.5,1,-0.35' : '-0.5,0.45,1')).split(',').map(Number)).normalize();
+const sun = new THREE.DirectionalLight(0xffffff, 2.2);
+sun.position.copy(c).addScaledVector(sunDir, size * 2);
+sun.target.position.copy(c);
+sun.castShadow = true;
+sun.shadow.mapSize.set(4096, 4096);
+const sc = sun.shadow.camera; sc.left = sc.bottom = -size; sc.right = sc.top = size; sc.near = 1; sc.far = size * 5;
+sun.shadow.radius = 14; sun.shadow.blurSamples = 25; sun.shadow.bias = -0.0004;
+scene.add(sun, sun.target);
+const rim = new THREE.DirectionalLight(0xffffff, 0.7); // 반대쪽 가장자리 빛
+rim.position.copy(c).addScaledVector(new THREE.Vector3(-sunDir.x, -sunDir.y, sunDir.z * 0.4), size * 2);
+scene.add(rim);
+
+const camera = new THREE.PerspectiveCamera(Number(q.get('fov') || 28), W / H, 1, 100000);
+camera.up.copy(up);
+const fb = fitBox.isEmpty() ? box : fitBox.expandByScalar(Number(q.get('pad') || 6));
+const fc = fb.getCenter(new THREE.Vector3());
+const corners = [];
+for (const x of [fb.min.x, fb.max.x]) for (const y of [fb.min.y, fb.max.y]) for (const z of [fb.min.z, fb.max.z]) corners.push(new THREE.Vector3(x, y, z));
+const extent = (d) => { camera.position.copy(fc).addScaledVector(dir, d); camera.lookAt(fc); camera.updateMatrixWorld(); camera.updateProjectionMatrix(); let e = 0; for (const k of corners) { const v = k.clone().project(camera); e = Math.max(e, Math.abs(v.x), Math.abs(v.y)); } return e; };
+const fsz = fb.getSize(new THREE.Vector3()).length();
+let lo = fsz * 0.3, hi = fsz * 20;
+for (let i = 0; i < 40; i++) { const mid = (lo + hi) / 2; if (extent(mid) > 0.8) lo = mid; else hi = mid; }
+if (q.get('dist')) hi = Number(q.get('dist')); // dist=고정 거리: 여러 장의 크기를 같게
+extent(hi);
+log('거리 ' + hi.toFixed(1));
+renderer.render(scene, camera);
+window.LOG = document.getElementById('log').textContent;
+const blob = await new Promise((r) => renderer.domElement.toBlob(r, 'image/png'));
+await fetch(`/save?name=${out}.png`, { method: 'POST', body: blob });
+log(`저장: assets/line/${out}.png (${(blob.size / 1024).toFixed(0)} KB)`);
+document.title = 'DONE';
+</script>
+</body>
+</html>
